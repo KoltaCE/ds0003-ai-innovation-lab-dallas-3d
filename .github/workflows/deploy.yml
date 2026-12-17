@@ -1,0 +1,131 @@
+name: Deploy demo
+
+# main          -> https://<repo-name>.ce-share.link            (the live site)
+# other branch  -> https://<repo-name>--<branch>.ce-share.link  (preview, same password)
+# deleted branch -> its preview is removed
+on:
+  push:
+    branches: ["**"]
+  delete:
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # lets GitHub sign in to AWS without stored keys (OIDC)
+  contents: read
+
+# One deploy at a time per branch; a newer push replaces an older running one.
+concurrency:
+  group: deploy-${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  # ---- Fill these in ONCE in the template repo (values from `terraform output template_workflow_values`)
+  AWS_REGION: ap-southeast-2
+  AWS_ROLE_ARN: arn:aws:iam::344144760273:role/ce-demos-github-deploy
+  BUCKET: ce-demos-sites-344144760273
+  DISTRIBUTION_ID: E32H2CCEVAWTTF
+  DOMAIN: ce-share.link
+  # Passed as env (never pasted into scripts) so branch names can't inject commands.
+  REPO_NAME: ${{ github.event.repository.name }}
+  RAW_BRANCH: ${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
+
+jobs:
+  deploy:
+    # Don't deploy the template itself.
+    if: github.event.repository.name != 'demo-template' && github.event_name != 'delete'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out where this branch goes
+        run: |
+          set -euo pipefail
+          SLUG=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          if [ "$RAW_BRANCH" = "main" ]; then
+            PREFIX="$SLUG"; URL="https://$SLUG.$DOMAIN/"
+          else
+            # Lowercase, anything else -> single hyphens, fit in a 63-char host label.
+            B=$(printf '%s' "$RAW_BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+            MAX=$(( 61 - ${#SLUG} )); [ "$MAX" -gt 60 ] && MAX=60
+            B=$(printf '%s' "${B:0:$MAX}" | sed -E 's/-+$//')
+            [ -n "$B" ] || { echo "Branch name has no usable characters; nothing to deploy."; exit 1; }
+            PREFIX="_previews/$SLUG/$B"; URL="https://$SLUG--$B.$DOMAIN/"
+          fi
+          { echo "SLUG=$SLUG"; echo "PREFIX=$PREFIX"; echo "URL=$URL"; } >> "$GITHUB_ENV"
+          echo "Deploying $RAW_BRANCH to $URL"
+
+      # Optional build step: if the repo has a package.json with a "build" script
+      # (Vite, Astro, etc.), it is built and dist/ (or build/ or out/) is published.
+      # Plain HTML repos skip this and publish the repo root - or, if the root has
+      # no index.html, the one top-level folder that has (e.g. site/ or prism/).
+      - name: Build (only if package.json has a build script)
+        id: build
+        run: |
+          DIR="."
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npm run build
+            for d in dist build out; do
+              if [ -d "$d" ]; then DIR="$d"; break; fi
+            done
+          fi
+          if [ "$DIR" = "." ] && [ ! -f index.html ]; then
+            FOUND=$(find . -mindepth 2 -maxdepth 2 -name index.html \
+              -not -path "./node_modules/*" -not -path "./.*" | sed -E 's#^\./##; s#/index\.html$##')
+            if [ "$(printf '%s\n' "$FOUND" | grep -c .)" = 1 ]; then
+              DIR="$FOUND"
+              echo "No index.html in the repo root; publishing the $DIR/ folder instead."
+            else
+              echo "::warning::No index.html in the repo root, so the site address will show 'Page not found'. Put index.html in the root (or in a single top-level folder)."
+            fi
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Publishing: $DIR"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3
+        env:
+          DIR: ${{ steps.build.outputs.dir }}
+        run: |
+          aws s3 sync "$DIR" "s3://$BUCKET/$PREFIX/" --delete \
+            --exclude ".git/*" --exclude ".github/*" --exclude ".claude/*" --exclude ".gitignore" \
+            --exclude "node_modules/*" --exclude "package.json" --exclude "package-lock.json" \
+            --exclude "README.md" --exclude "CLAUDE.md" --exclude ".DS_Store"
+          # ce-demo.json is published on purpose: ce-data.js reads the data API settings from it.
+          if [ -f ce-demo.json ] && [ "$DIR" != "." ]; then
+            aws s3 cp ce-demo.json "s3://$BUCKET/$PREFIX/ce-demo.json"
+          fi
+
+      - name: Clear CDN cache
+        run: |
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/$PREFIX/*" > /dev/null
+          echo "Live at $URL"
+          echo "### Live at $URL" >> "$GITHUB_STEP_SUMMARY"
+
+  remove-preview:
+    # A deleted branch takes its preview down. (main is never removed this way.)
+    if: >-
+      github.event.repository.name != 'demo-template' && github.event_name == 'delete' &&
+      github.event.ref_type == 'branch' && github.event.ref != 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Remove preview files
+        run: |
+          set -euo pipefail
+          SLUG=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          B=$(printf '%s' "$RAW_BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+          MAX=$(( 61 - ${#SLUG} )); [ "$MAX" -gt 60 ] && MAX=60
+          B=$(printf '%s' "${B:0:$MAX}" | sed -E 's/-+$//')
+          [ -n "$B" ] || exit 0
+          aws s3 rm "s3://$BUCKET/_previews/$SLUG/$B/" --recursive
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/_previews/$SLUG/$B/*" > /dev/null
+          echo "Removed preview https://$SLUG--$B.$DOMAIN/"
